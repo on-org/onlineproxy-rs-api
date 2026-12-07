@@ -1,0 +1,82 @@
+[package]
+name = "onlineproxy-rs-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Typed async and blocking Rust client for the OnlineProxy mobile proxy API"
+license = "Apache-2.0"
+authors = ["s00d"]
+repository = "https://github.com/on-org/onlineproxy-rs-api"
+documentation = "https://docs.rs/onlineproxy-rs-api"
+readme = "README.md"
+keywords = ["onlineproxy", "proxy", "mobile-proxy", "api", "client"]
+categories = ["api-bindings", "asynchronous", "web-programming::http-client"]
+# Anchored with "/": unanchored patterns match at any depth (docs/node_modules/**/README.md).
+include = ["/src/**/*", "/LICENSE", "/README.md", "/CHANGELOG.md", "/Cargo.toml"]
+
+[features]
+default = ["async"]
+# Async `Client` (reqwest; any async runtime reqwest supports, usually tokio).
+async = ["dep:reqwest"]
+# Blocking `blocking::Client`.
+blocking = ["dep:reqwest", "reqwest/blocking"]
+# `mock::MockOnlineProxy`: an in-process fake OnlineProxy API (a `Transport` / `BlockingTransport`) for your own
+# tests. No extra dependencies; needs `async` or `blocking` for a client.
+mock-transport = []
+# `mock-transport` plus `MockOnlineProxy::start()`, the same fake served over local HTTP (wiremock; implies `async`).
+mock = ["async", "mock-transport", "dep:wiremock"]
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# 0.6.5 uses let chains (Rust 1.88) without declaring a rust-version.
+wiremock = { version = ">=0.6, <0.6.5", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
+
+[[test]]
+name = "client"
+required-features = ["async"]
+
+[[test]]
+name = "client_api"
+required-features = ["async"]
+
+[[test]]
+name = "sale"
+required-features = ["async"]
+
+[[test]]
+name = "orders"
+required-features = ["async"]
+
+[[test]]
+name = "account"
+required-features = ["async"]
+
+[[test]]
+name = "integration"
+required-features = ["async"]
+
+[[test]]
+name = "mock"
+required-features = ["mock-transport", "async", "blocking"]
+
+[[test]]
+name = "mock_server"
+required-features = ["mock", "blocking"]
+
+[[test]]
+name = "blocking"
+required-features = ["blocking"]
+
+[[example]]
+name = "buy_proxy"
+required-features = ["async"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
