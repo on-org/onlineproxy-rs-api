@@ -1,0 +1,815 @@
+# Account
+
+All methods can fail with `ApiErrorKind::Auth`, `Banned`, `RateLimit` and `Error::Transport`.
+
+## payment
+
+Money and bonus balances.
+
+```rust
+pub async fn payment(&self) -> Result<Balances> // { payment: Option<Payment>, bonus: Option<Bonus> }
+```
+
+`Payment`: `{ id, id_user, spent, income_usd, income_now, created_at, updated_at, balance }` — the amounts are JSON **numbers** here (`f64`), unlike everywhere else. `Bonus`: `{ id, user_id, balance, created_at, updated_at }` with `balance` a decimal string; `None` until the first bonus. For the money balance as a string use [`client.client().balance()`](https://on-org.github.io/onlineproxy-rs-api/client#balance).
+
+```rust
+let balances = client.account().payment().await?;
+```
+
+## check_balance
+
+Whether the balances cover `count` proxies at `price` each, and how the payment would be split (bonus balance first).
+
+```rust
+pub async fn check_balance(&self, price: &str, count: u32) -> Result<BalanceCheck>
+```
+
+`price` is the price of one proxy, USD; `count` 1–10. `BalanceCheck`: `{ enough, lack, bonus_usage, bonus_left, bonus_credit, balance_usage, balance_left }`, amounts as decimal strings.
+
+```rust
+let check = client.account().check_balance("2.50", 3).await?;
+println!("enough: {}, lack {}", check.enough, check.lack);
+```
+
+Errors: `Validation`, `Other` with status 200 for a billing error (`Payment not found!`).
+
+## periods
+
+Rental periods in days. Deprecated by the server: prefer [`sale().pools()`](https://on-org.github.io/onlineproxy-rs-api/sale#pools).
+
+```rust
+pub async fn periods(&self) -> Result<Vec<u32>>
+```
+
+```rust
+let periods = client.account().periods().await?; // [1, 7, 14, 30]
+```
+
+## fee
+
+The service fee included in catalog prices: `percent` of the price, at least `min`. Purchases below `min` are refused.
+
+```rust
+pub async fn fee(&self) -> Result<Fee> // { percent: f64, min: String }
+```
+
+```rust
+let fee = client.account().fee().await?;
+```
+
+
+# Changelog
+
+The full history is in [CHANGELOG.md](https://github.com/on-org/onlineproxy-rs-api/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
+
+## 0.1.0
+
+First release.
+
+- `Client` (async) and `blocking::Client` (feature `blocking`) with the same four sections: `client.client()` (Client API), `client.sale()`, `client.orders()`, `client.account()` — the whole buyer API.
+- Money stays a decimal `String`; types follow the OpenAPI specs.
+- One error type with `ApiErrorKind` by HTTP status (`Auth`, `Banned`, `NotFound`, `Validation`, `RateLimit` with `retry_after`, `Other`), plus `Transport`, `Decode`, `Config`.
+- `MockOnlineProxy`, an offline fake of the API for your tests — see [Testing](https://on-org.github.io/onlineproxy-rs-api/testing).
+
+
+# Client API
+
+The Client API (`https://onlineproxy.io/api/client/v1`) is the minimal integration: check prices, buy one proxy, manage it. A proxy here is the same object as an order in [`client.orders()`](https://on-org.github.io/onlineproxy-rs-api/orders): `proxy.id` works there too.
+
+`ProxyFilter`: `{ geo_country, geo_region, geo_city, geo_operator: Vec<String>, type: Vec<ProxyType>, protocol: Vec<Protocol>, city_rotation: Option<bool> }` — lists, empty = any value. `city_rotation` is sent only by purchases.
+
+`Proxy`: `{ id, login, password, protocol, host, port, geo_country, geo_city, geo_operator, private, rotate_ip_url, rotate_ip_freq, rotate_ip_freq_options, city_rotation, rotate_city_freq, start_at, stop_at }`. `login`/`password`/`geo_city`/`geo_operator` are `Option`s; `rotate_ip_url` is `None` when the IP cannot be rotated on demand.
+
+All methods can fail with `ApiErrorKind::Auth` (401), `Banned` (456), `RateLimit` (429, 60 requests per minute) and `Error::Transport`. Blocking: the same methods without `.await`.
+
+## balance
+
+Account balance in USD.
+
+```rust
+pub async fn balance(&self) -> Result<Balance>
+```
+
+`balance` is a decimal string with 2 decimals, negative when below zero.
+
+```rust
+let balance = client.client().balance().await?.balance; // "97.50"
+```
+
+## filters
+
+Filter values of the proxies available for purchase under the given filters.
+
+```rust
+pub async fn filters(&self, filter: &ProxyFilter) -> Result<AvailableFilters>
+```
+
+`AvailableFilters`: `{ geo_country: Vec<Option<String>>, geo_region: Vec<Option<String>>, geo_city: Vec<FilterCity>, geo_operator: Vec<FilterOperator>, type, protocol }`. The server may send any list as an object with numeric keys (`{"0": "RU", "2": "BG"}`); the client always returns `Vec`s, in key order.
+
+```rust
+let filter = ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() };
+let cities = client.client().filters(&filter).await?.geo_city;
+```
+
+Errors: `Validation` for malformed filters.
+
+## tariffs
+
+Purchase periods under the filters with their current minimum price.
+
+```rust
+pub async fn tariffs(&self, filter: &ProxyFilter) -> Result<Vec<Tariff>> // Tariff { period: u32, price: String }
+```
+
+Empty when nothing is available. Pass `period` and `price` unchanged to `order`.
+
+```rust
+let filter = ProxyFilter {
+    geo_country: vec!["DE".into()],
+    r#type: vec![ProxyType::Private],
+    ..ProxyFilter::default()
+};
+let tariffs = client.client().tariffs(&filter).await?;
+```
+
+## order
+
+Buys one proxy and charges the balance. Not idempotent: each call buys a new proxy.
+
+```rust
+pub async fn order(&self, params: &OrderProxyParams) -> Result<Proxy>
+```
+
+| Field     | Type          | Description                                                                                           |
+| --------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| `filters` | `ProxyFilter` | Use the same filters as for `tariffs`; `city_rotation: Some(true)` — only proxies with city rotation. |
+| `period`  | `u32`         | Days, a `period` of `tariffs()`.                                                                      |
+| `price`   | `String`      | Must equal the current `price` of that period for the same filters (higher too is refused).           |
+
+```rust
+let params = OrderProxyParams {
+    filters: ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() },
+    period: 1,
+    price: "2.50".into(),
+};
+let proxy = client.client().order(&params).await?;
+```
+
+Errors: `Other` 400 `No proxies available to order` (nothing matches, or the price is not the current one) or `Low Balance`; `Validation` (a missing period).
+
+## proxies
+
+Your proxies, without pagination, in no guaranteed order.
+
+```rust
+pub async fn proxies(&self, expired: Option<bool>) -> Result<Vec<Proxy>>
+```
+
+Default: active proxies. `Some(true)`: only finished ones (expired or refunded). Proxies of auto-renewal orders that have not started are in neither list.
+
+```rust
+let active = client.client().proxies(None).await?;
+let finished = client.client().proxies(Some(true)).await?;
+```
+
+## proxy
+
+One proxy, in any state.
+
+```rust
+pub async fn proxy(&self, id: u64) -> Result<Proxy>
+```
+
+```rust
+let proxy = client.client().proxy(id).await?;
+```
+
+Errors: `NotFound`, `Auth` 403 (another account's proxy).
+
+## update_proxy
+
+Changes the automatic IP and city rotation frequency. `0` disables it; `None` fields are not sent.
+
+```rust
+pub async fn update_proxy(&self, id: u64, params: &UpdateProxyParams) -> Result<Proxy>
+```
+
+| Field              | Type          | Description                                               |
+| ------------------ | ------------- | --------------------------------------------------------- |
+| `rotate_ip_freq`   | `Option<u32>` | Minutes, 0–60. Non-zero needs `rotate_ip_url`.            |
+| `rotate_city_freq` | `Option<u32>` | Hours: 0, 2, 8, 12 or 24. Non-zero needs `city_rotation`. |
+
+```rust
+let params = UpdateProxyParams { rotate_ip_freq: Some(5), ..UpdateProxyParams::default() };
+let proxy = client.client().update_proxy(id, &params).await?;
+```
+
+Errors: `Validation` (out of range, unsupported rotation), `Other` 400 `Proxy expired.`, `NotFound`.
+
+## rotate_city
+
+Queues a change of the proxy server within the same city. Once per 180 s per proxy.
+
+```rust
+pub async fn rotate_city(&self, id: u64) -> Result<()>
+```
+
+```rust
+client.client().rotate_city(id).await?;
+```
+
+Errors: `RateLimit` (cooldown; `retry_after` holds the seconds left), `Other` 400 (no city rotation, or not active).
+
+## fingerprint_profiles
+
+TCP-fingerprint profiles a private proxy supports, and the current one.
+
+```rust
+pub async fn fingerprint_profiles(&self, id: u64) -> Result<FingerprintProfiles> // { profiles: Vec<String>, current: Option<String> }
+```
+
+```rust
+let profiles = client.client().fingerprint_profiles(id).await?;
+println!("{:?}, current {:?}", profiles.profiles, profiles.current);
+```
+
+Errors: `Other` 400 `Provider doesn't support fingerprint.` (shared proxy or provider without fingerprints).
+
+## set_fingerprint
+
+Sets the TCP-fingerprint profile, or resets it to the provider default with `None`.
+
+```rust
+pub async fn set_fingerprint(&self, id: u64, value: Option<&str>) -> Result<()>
+```
+
+```rust
+client.client().set_fingerprint(id, Some("Windows 7")).await?;
+client.client().set_fingerprint(id, None).await?;
+```
+
+Errors: `Validation` (`Invalid fingerprint value.`), `Other` 400 (not active, provider error).
+
+## rotate
+
+Queues an IP rotation of the proxy. Once per 120 s per proxy. Authorized by the proxy's rotation token, not by the API token: no `Authorization` header is sent.
+
+```rust
+pub async fn rotate(&self, token_or_url: &str) -> Result<()>
+```
+
+Pass the whole `rotate_ip_url` or its `token` value. Anyone with that URL can rotate the IP: keep it secret.
+
+```rust
+let proxy = client.client().proxy(id).await?;
+if let Some(url) = &proxy.rotate_ip_url {
+    client.client().rotate(url).await?;
+}
+```
+
+`Ok(())` means the rotation is queued, not done. Errors: `RateLimit` (cooldown), `Other` 400 `Proxy expired or doesn't exist.`, `Validation` (a missing or malformed token).
+
+
+# Orders
+
+An order is a bought proxy; its `id` is the proxy `id` of the [Client API](https://on-org.github.io/onlineproxy-rs-api/client).
+
+`Order`: `{ id, proxy_id, user_id, login, password, protocol, host, port, ip_version, private, geo_country, geo_region, geo_city, geo_operator, rotate_ip_token, rotate_ip_freq, ip_rotated_at, city_rotation, rotate_city_freq, city_rotated_at, credentials_changed_at, credentials_change_seen_at, fingerprint, price, fee, income, bonus, prolong_period, prolong_status, prolong_order_id, period, batch_order_id, stop_at, created_at, updated_at }`. Money fields are decimal strings.
+
+All methods can fail with `ApiErrorKind::Auth` (401, or 403 for another account's order), `NotFound`, `Banned`, `RateLimit` and `Error::Transport`.
+
+## list
+
+Your orders, newest first, 15 per page.
+
+```rust
+pub async fn list(&self, params: &OrdersListParams) -> Result<Page<BuyerOrder>>
+```
+
+| Field        | Type             | Description                                                                                            |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------ |
+| `from`, `to` | `Option<String>` | Creation time bounds, inclusive. Prefer ISO-8601 with an offset: a value without one is read as UTC+3. |
+| `page`       | `Option<u32>`    | From 1.                                                                                                |
+
+`Page<T>`: `{ data: Vec<T>, links: { first, last, prev, next }, meta: { current_page, from, last_page, links, path, per_page, to, total } }`. `BuyerOrder` is `{ order: Order (flattened), proxy, cashback, debit_bonus_transaction, credit_bonus_transaction }`.
+
+```rust
+let page = client.orders().list(&OrdersListParams { page: Some(1), ..OrdersListParams::default() }).await?;
+println!("{} orders", page.meta.total);
+```
+
+## update
+
+Changes rotation intervals and auto-renewal; `None` fields keep their values.
+
+```rust
+pub async fn update(&self, id: u64, params: &UpdateOrderParams) -> Result<Order>
+```
+
+| Field              | Type                  | Description                                                            |
+| ------------------ | --------------------- | ---------------------------------------------------------------------- |
+| `rotate_ip_freq`   | `Option<u32>`         | Minutes, 0–60; `0` — off.                                              |
+| `rotate_city_freq` | `Option<u32>`         | Hours: 0, 2, 8, 12 or 24; `0` — off.                                   |
+| `prolong_period`   | `Option<Option<u32>>` | Auto-renewal period, days; `Some(None)` sends `null` and turns it off. |
+
+```rust
+let params = UpdateOrderParams { prolong_period: Some(Some(30)), ..UpdateOrderParams::default() };
+let order = client.orders().update(id, &params).await?;
+```
+
+Errors: `Validation` (`The selected renewal period is not available.`, `Renewal is not available.`), `Other` 400 `Proxy expired.`.
+
+## rotate
+
+Queues an IP rotation. Once per 60 s per order.
+
+```rust
+pub async fn rotate(&self, id: u64) -> Result<OrderRotation> // { rotate_ip_available_in: u64 }
+```
+
+```rust
+let rotation = client.orders().rotate(id).await?;
+```
+
+Errors: `RateLimit` (cooldown), `Other` 400 (no IP rotation, or not active).
+
+## credentials
+
+Current connection settings of an active order. 10 requests per minute per user.
+
+```rust
+pub async fn credentials(&self, id: u64) -> Result<Credentials> // { protocol, host, port, login, password }
+```
+
+```rust
+let c = client.orders().credentials(id).await?;
+println!("{}://{}:{}@{}:{}", c.protocol, c.login, c.password, c.host, c.port);
+```
+
+Errors: `Other` 400 `Order is not on sale`.
+
+## external_ip
+
+The IP address seen through the proxy. Can take about 10 s.
+
+```rust
+pub async fn external_ip(&self, id: u64) -> Result<ExternalIp> // { ip: String }
+```
+
+```rust
+let ip = client.orders().external_ip(id).await?.ip;
+```
+
+Errors: `Other` 400 (not active, IP not determined).
+
+## vpn_config
+
+Downloads the OpenVPN configuration of an active order whose provider supports it.
+
+```rust
+pub async fn vpn_config(&self, id: u64) -> Result<VpnConfig> // { content_type, filename: Option<String>, bytes: Vec<u8> }
+```
+
+`content_type` is `text/plain` (a `config.ovpn`) or `application/zip`, depending on the provider; `filename` comes from `Content-Disposition`.
+
+```rust
+let file = client.orders().vpn_config(id).await?;
+std::fs::write(file.filename.as_deref().unwrap_or("config.ovpn"), &file.bytes).ok();
+```
+
+Errors: `Other` 400 (not active, no VPN), `Other` 500 (invalid provider answer).
+
+## change_protocol
+
+Switches the proxy to another protocol, at most twice per order. Credentials or even the proxy may change: apply the `to` values.
+
+```rust
+pub async fn change_protocol(&self, id: u64, protocol: Protocol) -> Result<ProtocolChange>
+```
+
+`ProtocolChange`: `{ id, order_id, changes: { protocol, login, password, host, port, proxy_id }, created_at, updated_at }`, each change an `Option<Change { from, to }>`.
+
+```rust
+let change = client.orders().change_protocol(id, Protocol::Socks5).await?;
+if let Some(port) = change.changes.port {
+    println!("port {} -> {}", port.from, port.to);
+}
+```
+
+Errors: `Other` 400 `Protocol change is not available.`, `RateLimit` (a change in progress, `retry_after: None`), `Validation`.
+
+## recover
+
+Queues a recovery of a non-working private proxy: health check, reboot, check again and, with `replace_allowed`, a replacement.
+
+```rust
+pub async fn recover(&self, id: u64, replace_allowed: bool) -> Result<ProxyRecovery>
+```
+
+`ProxyRecovery`: `{ id, order_id, replace_allowed, state, precheck, reboot, postcheck, replace, replace_changes, status, ticket_id, available_in, created_at, updated_at }`. `status` is `None` while in progress.
+
+```rust
+let recovery = client.orders().recover(id, false).await?;
+```
+
+Errors: `Other` 400 `Recovery is not supported.` / `Order is not on sale`, `RateLimit` (the previous recovery is not finished, or the reboot interval).
+
+## recovery
+
+A recovery; poll it until `status` is not `None`.
+
+```rust
+pub async fn recovery(&self, recovery_id: u64) -> Result<ProxyRecovery>
+```
+
+```rust
+let status = client.orders().recovery(7).await?.status;
+```
+
+Errors: `NotFound` `ProxyRecovery not found.`.
+
+## feedback
+
+Creates the order feedback, or updates it; `None` fields keep their values.
+
+```rust
+pub async fn feedback(&self, id: u64, params: &FeedbackParams) -> Result<Feedback>
+```
+
+`FeedbackParams { rating: Option<bool>, review: Option<String> }`; `review` is 4–255 characters. `Feedback`: `{ id, order_id, rating, review, created_at, updated_at }`.
+
+```rust
+let params = FeedbackParams { rating: Some(true), review: Some("Stable and fast".into()) };
+client.orders().feedback(id, &params).await?;
+```
+
+Errors: `Validation`.
+
+
+# Sale
+
+The sale part of the cabinet API (`https://onlineproxy.io/api/v1`). Prices are grouped into pools: one per period, country, type and price. Buy at a pool `price` exactly.
+
+Purchases take a `ProxyFilter` (lists, empty = any, plus `city_rotation`); empty lists are not sent. The server echoes stored filters as `SaleFilters` (every key present, `city_rotation: bool`).
+
+All methods except `catalog` and `countries` need a token and can fail with `ApiErrorKind::Auth`, `Banned`, `RateLimit` (120 requests per minute) and `Error::Transport`.
+
+## catalog
+
+Public price overview per country. No token needed.
+
+```rust
+pub async fn catalog(&self) -> Result<Vec<CatalogItem>>
+```
+
+`CatalogItem`: `{ country, types: Vec<CatalogTypePrice>, periods: Vec<CatalogPeriod> }`, `CatalogTypePrice { type, price: Option<String> }` (`None` when not in stock), `CatalogPeriod { period, types }`.
+
+```rust
+let catalog = client.sale().catalog().await?;
+```
+
+## countries
+
+Country codes enabled for the catalog, sorted. No token needed. Not the list of countries in stock.
+
+```rust
+pub async fn countries(&self) -> Result<Vec<String>>
+```
+
+```rust
+let codes = client.sale().countries().await?; // ["AD", "AE", …]
+```
+
+## pools
+
+Sale pools with the stock at each price.
+
+```rust
+pub async fn pools(&self, filter: &ProxyFilter, params: &PoolsParams) -> Result<Vec<Pool>>
+```
+
+`PoolsParams { period: Option<u32> (1, 7, 14, 30), city_rotation: Option<bool> }`. `Pool`: `{ filters: { geo_country, type }, count, price, period }`.
+
+```rust
+let filter = ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() };
+let pools = client.sale().pools(&filter, &PoolsParams { period: Some(7), ..PoolsParams::default() }).await?;
+```
+
+Errors: `Validation`.
+
+## offer
+
+What `count` purchases of a pool would get. Here the type is a single value.
+
+```rust
+pub async fn offer(&self, params: &OfferParams) -> Result<Offer>
+```
+
+| Field     | Type          | Description                               |
+| --------- | ------------- | ----------------------------------------- |
+| `type`    | `ProxyType`   | Required, single.                         |
+| `filters` | `ProxyFilter` | Pool filters; its `type` list is ignored. |
+| `period`  | `u32`         | Days: 1, 7, 14 or 30.                     |
+| `price`   | `String`      | A pool price.                             |
+| `count`   | `u32`         | 1–10.                                     |
+
+`Offer`: `{ geo_city, geo_operator, rotate: Option<OfferRotate { configurable, freq }>, network, vpn, fingerprint_supported }`.
+
+```rust
+let params = OfferParams {
+    r#type: ProxyType::Shared,
+    filters: ProxyFilter { geo_country: vec!["US".into()], ..ProxyFilter::default() },
+    period: 7,
+    price: "5.00".into(),
+    count: 2,
+};
+let offer = client.sale().offer(&params).await?;
+```
+
+Errors: `Other` 400 `No proxies available to order` (no pool at this price or not enough stock), `Validation`.
+
+## order_many
+
+Buys one proxy from a pool and debits the balance (bonus balance first, up to 30 % of the price). Synchronous: returns the created order.
+
+```rust
+pub async fn order_many(&self, params: &SaleOrderParams) -> Result<Order>
+```
+
+| Field                          | Type                            | Description                                           |
+| ------------------------------ | ------------------------------- | ----------------------------------------------------- |
+| `filters`                      | `ProxyFilter`                   | Pool filters.                                         |
+| `period`, `price`              | `u32`, `String`                 | The pool's period and exact price.                    |
+| `proxy_id`, `referrer_shop_id` | `Option<u64>`, `Option<String>` | Showcase purchase of a seller's proxy: both together. |
+
+```rust
+let params = SaleOrderParams {
+    filters: ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() },
+    period: 1,
+    price: "2.50".into(),
+    ..SaleOrderParams::default()
+};
+let order = client.sale().order_many(&params).await?;
+```
+
+Errors: `Other` 400 `Insufficient funds.` / `No proxies available to order`, `Other` with status 200 for a billing error (`Payment not found!`), `Validation`.
+
+## batch_order
+
+Queues the purchase of 2–10 proxies from one pool. A background job buys them; the created orders carry `batch_order_id`.
+
+```rust
+pub async fn batch_order(&self, params: &BatchOrderParams) -> Result<BatchOrder>
+```
+
+`BatchOrderParams { filters, period, price, count }`. `BatchOrder`: `{ id, user_id, filters, period, price, count, status, created_at, updated_at }`; `status` is `new` in this answer.
+
+```rust
+let params = BatchOrderParams {
+    filters: ProxyFilter { geo_country: vec!["US".into()], ..ProxyFilter::default() },
+    period: 7,
+    price: "5.00".into(),
+    count: 3,
+};
+let batch = client.sale().batch_order(&params).await?;
+```
+
+Errors: `Other` 400 `Insufficient funds.` / `No proxies available to order`, `Other` status 200 (billing), `Validation`.
+
+## subscribe
+
+E-mail notification once matching proxies are in stock.
+
+```rust
+pub async fn subscribe(&self, params: &SubscribeParams) -> Result<Subscription>
+```
+
+`SubscribeParams { filters, period: Option<u32>, email }`. An identical open subscription is returned unchanged. `Subscription`: `{ id, user_id, email, filters, period, check_at, satisfied_at, created_at, updated_at }`.
+
+```rust
+let params = SubscribeParams {
+    filters: ProxyFilter { geo_country: vec!["FR".into()], ..ProxyFilter::default() },
+    email: "me@example.com".into(),
+    ..SubscribeParams::default()
+};
+let subscription = client.sale().subscribe(&params).await?;
+```
+
+Errors: `Other` 400 `Proxy in stock` (buy instead), `RateLimit` with `retry_after: None` at 25 subscriptions, `Validation`.
+
+## deferred_orders
+
+Your deferred orders, not paginated.
+
+```rust
+pub async fn deferred_orders(&self, params: &DeferredOrdersParams) -> Result<Vec<DeferredOrder>>
+```
+
+`DeferredOrdersParams { status: Option<DeferredOrderStatus>, recent: Option<bool> }`: `recent: Some(true)` — only those updated within 30 minutes. `DeferredOrderStatus`: `New`, `Pending`, `Success`, `Missing`, `LowBalance`, `Failed`, `Expired`.
+
+```rust
+let params = DeferredOrdersParams { status: Some(DeferredOrderStatus::Pending), ..DeferredOrdersParams::default() };
+let pending = client.sale().deferred_orders(&params).await?;
+```
+
+## create_deferred_order
+
+Saves a purchase to run after a balance top-up that references its id. No balance check, no debit now.
+
+```rust
+pub async fn create_deferred_order(&self, params: &SaleOrderParams) -> Result<DeferredOrder>
+```
+
+`DeferredOrder`: `{ id, user_id, payment_order_id, shop_user_id, proxy_id, filters, period, price, test_allow_real, status, order_id, created_at, updated_at }`.
+
+```rust
+let params = SaleOrderParams {
+    filters: ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() },
+    period: 30,
+    price: "40.00".into(),
+    ..SaleOrderParams::default()
+};
+let deferred = client.sale().create_deferred_order(&params).await?;
+```
+
+Errors: `Other` 400 `No proxies available to order` (no pool at this price), `Validation`.
+
+
+# Testing
+
+`MockOnlineProxy` is an in-process fake of the OnlineProxy API that ships with the crate. It is a `Transport` and a `BlockingTransport` that answer like the real backend — same shapes, same statuses and messages, `Retry-After` on cooldowns — and keep a balance, offers, orders and their rotation times. Your code talks to a normal `Client` (or `blocking::Client`), so nothing in it changes for tests. It is deterministic: ids, logins, ports and rotation tokens come from a counter, and time stands still until you call `advance_clock`.
+
+## Setup
+
+Enable the `mock-transport` feature for your tests. It adds no dependencies and works with the async client (default) and with `blocking`:
+
+```toml
+[dev-dependencies]
+onlineproxy-rs-api = { version = "0.1", features = ["mock-transport"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use onlineproxy_rs_api::mock::{MockOnlineProxy, MockOptions};
+
+fn setup() -> onlineproxy_rs_api::Result<()> {
+    let mock = MockOnlineProxy::new(MockOptions { balance: "10.00".into(), ..MockOptions::default() });
+    let client = mock.client()?; // a Client wired to the mock; `client_blocking()` for the blocking one
+    Ok(())
+}
+```
+
+```rust
+pub struct MockOptions {
+    pub api_key: String,         // default "mock-key"
+    pub balance: String,         // USD, default "100.00"
+    pub offers: Vec<MockOffer>,  // replaces the defaults
+    pub clock: i64,              // Unix seconds, default 1767225600 (2026-01-01T00:00:00Z)
+}
+```
+
+| Field     | Default                             | Description                                                  |
+| --------- | ----------------------------------- | ------------------------------------------------------------ |
+| `api_key` | `"mock-key"`                        | Token the mock accepts. `mock.client()` uses it.             |
+| `balance` | `"100.00"`                          | Starting balance, USD, a decimal string.                     |
+| `offers`  | DE private and US shared, see below | What is on sale.                                             |
+| `clock`   | `2026-01-01T00:00:00Z`              | Start of the mock clock; it moves only with `advance_clock`. |
+
+`MockOffer`: `{ country, type, operator, city, region: Option<String>, protocol: Vec<Protocol>, prices: BTreeMap<u32, String>, stock, city_rotation: Option<bool> }` (`city_rotation` `None`: on for private offers). Defaults (`mock::default_offers()`):
+
+| country | type      | operator / city    | prices (1 / 7 / 30 days)   | stock | city rotation |
+| ------- | --------- | ------------------ | -------------------------- | ----- | ------------- |
+| `DE`    | `private` | Vodafone / Berlin  | `2.50` / `12.00` / `40.00` | 5     | yes           |
+| `US`    | `shared`  | Verizon / New York | `0.90` / `5.00` / `18.00`  | 5     | no            |
+
+To build the client yourself (other options, a wrong token), pass `mock.transport()`; any base URL works. `mock.builder()` returns a `ClientBuilder` with the mock's token and base URL already set.
+
+```rust
+use onlineproxy_rs_api::Client;
+use onlineproxy_rs_api::mock::MockOnlineProxy;
+
+fn wrong_token() -> onlineproxy_rs_api::Result<()> {
+    let mock = MockOnlineProxy::default();
+    let client = Client::builder().api_key("wrong").build_with(mock.transport())?; // every call: 401
+    Ok(())
+}
+```
+
+## A full example
+
+Buy a proxy, rotate its IP, hit the 120-second cooldown, move the clock, rotate again. No sleeping: the cooldown follows the mock clock.
+
+```rust
+use onlineproxy_rs_api::ApiErrorKind;
+use onlineproxy_rs_api::mock::{MockOnlineProxy, MockOptions};
+use onlineproxy_rs_api::types::{OrderProxyParams, ProxyFilter};
+
+#[tokio::test]
+async fn rotates_waits_out_the_cooldown_rotates_again() {
+    let mock = MockOnlineProxy::new(MockOptions { balance: "10.00".into(), ..MockOptions::default() });
+    let client = mock.client().unwrap();
+
+    let filters = ProxyFilter { geo_country: vec!["DE".into()], ..ProxyFilter::default() };
+    let tariff = client.client().tariffs(&filters).await.unwrap().remove(0);
+    let params = OrderProxyParams { filters, period: tariff.period, price: tariff.price };
+    let proxy = client.client().order(&params).await.unwrap();
+    assert_eq!(mock.balance(), "7.50");
+
+    let url = proxy.rotate_ip_url.unwrap();
+    client.client().rotate(&url).await.unwrap();
+    let error = client.client().rotate(&url).await.unwrap_err();
+    assert_eq!(error.kind(), Some(ApiErrorKind::RateLimit));
+    assert_eq!(error.api().unwrap().retry_after, Some(120));
+
+    mock.advance_clock(120);
+    client.client().rotate(&url).await.unwrap();
+}
+```
+
+The blocking client works the same way without any runtime: `mock.client_blocking()`, then the same calls without `.await`.
+
+## Errors
+
+`fail_next(status, body)` makes the next request answer that status. With `None` it sends the server's default: `{"message": "Unauthenticated."}` for 401, `Too Many Attempts.` plus `Retry-After: 60` for 429, `Banned` for 456, `{message, errors: {}}` for 422. `fail_next(200, Some(json!({"error": "WARNING_LOW_BALANCE"})))` reproduces the billing answer the server sends with HTTP 200. `fail_next_on(path, status, body)` fails only the next request to `path` (relative to `/api/`). `fail_next_transport(status)` / `fail_next_transport_on(path, status)` make the next request fail with a non-JSON body (`Error::Transport`). Failures queue up; each is used once.
+
+```rust
+use onlineproxy_rs_api::{ApiErrorKind, Error};
+use onlineproxy_rs_api::mock::MockOnlineProxy;
+use onlineproxy_rs_api::types::SaleOrderParams;
+use serde_json::json;
+
+#[tokio::test]
+async fn maps_server_failures_to_errors() {
+    let mock = MockOnlineProxy::default();
+    let client = mock.client().unwrap();
+
+    mock.fail_next(456, None);
+    assert_eq!(client.client().balance().await.unwrap_err().kind(), Some(ApiErrorKind::Banned));
+
+    mock.fail_next_on("v1/sale/order", 200, Some(json!({ "error": "WARNING_LOW_BALANCE" })));
+    let params = SaleOrderParams { period: 1, price: "2.50".into(), ..SaleOrderParams::default() };
+    let error = client.sale().order_many(&params).await.unwrap_err();
+    assert_eq!((error.status(), error.api().unwrap().message.as_str()), (Some(200), "WARNING_LOW_BALANCE"));
+
+    mock.fail_next_transport(503);
+    let error = client.client().balance().await.unwrap_err();
+    assert!(matches!(error, Error::Transport { status: Some(503), .. }));
+
+    assert_eq!(client.client().balance().await.unwrap().balance, "100.00"); // one-shot
+}
+```
+
+The state produces the real errors too: 401 `Unauthenticated.` without a valid token, 404 `Order not found.` for an unknown id, 422 with `errors` for invalid parameters, 400 `No proxies available to order` for a wrong price or no stock, `Low Balance` / `Insufficient funds.` when the balance is short, `Order is not on sale` / `Proxy expired.` for an expired order, 429 with `Retry-After` on the rotation cooldowns (token 120 s, order 60 s, city 180 s).
+
+## Inspecting requests
+
+`mock.requests()` lists every request received: `MockRequest { method, path, query, body, headers }`, `path` relative to `/api/`, `query` the `(key, value)` pairs in order (repeated keys such as `geo_country[]` repeat; `query_one` / `query_all` read them), `body` the parsed JSON, header names lowercase (`header(name)`).
+
+```rust
+use onlineproxy_rs_api::Method;
+use onlineproxy_rs_api::mock::MockOnlineProxy;
+use onlineproxy_rs_api::types::ProxyFilter;
+
+#[tokio::test]
+async fn sends_filters_with_brackets() {
+    let mock = MockOnlineProxy::default();
+    let filter = ProxyFilter { geo_country: vec!["DE".into(), "US".into()], ..ProxyFilter::default() };
+    mock.client().unwrap().client().tariffs(&filter).await.unwrap();
+
+    let request = &mock.requests()[0];
+    assert_eq!((request.method, request.path.as_str()), (Method::Get, "client/v1/tariffs"));
+    assert_eq!(request.query_all("geo_country[]"), vec!["DE", "US"]);
+    assert_eq!(request.header("authorization"), Some("Bearer mock-key"));
+}
+```
+
+## Control API
+
+| Member                                                                 | Description                                                                      |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `MockOnlineProxy::new(options)` / `default()`                          | An in-process mock.                                                              |
+| `client()` / `client_blocking()`                                       | A normal `Client` / `blocking::Client` wired to the mock.                        |
+| `transport()`                                                          | The `MockTransport` (`Transport` + `BlockingTransport`, cheap to clone).         |
+| `builder()` / `base_url()`                                             | A `ClientBuilder` with the mock's token and base URL / that base URL.            |
+| `set_balance(amount)` / `balance()`                                    | Set / read the balance, a decimal string. `set_balance` panics on anything else. |
+| `add_offer(offer)`                                                     | Put an offer on sale.                                                            |
+| `set_stock(country, type, n)`                                          | Set the stock of an offer; panics for an unknown one.                            |
+| `advance_clock(seconds)`                                               | Move time forward: cooldowns run down, orders expire.                            |
+| `expire(order_id)`                                                     | The order ends now; panics for an unknown one.                                   |
+| `fail_next(status, body)` / `fail_next_on(path, status, body)`         | The next request (to `path` only) answers that status and body.                  |
+| `fail_next_transport(status)` / `fail_next_transport_on(path, status)` | The next request fails with a non-JSON body.                                     |
+| `orders()`                                                             | Copies of the bought orders (`MockOrder`), for assertions.                       |
+| `requests()`                                                           | Copies of the requests received.                                                 |
+| `reset()`                                                              | Back to the constructor's state (balance, offers, clock).                        |
+
+## Over HTTP (feature `mock`)
+
+With the `mock` feature, `MockOnlineProxy::start().await` (or `start_with(options)`) also serves the same state on a local port (wiremock, needs a tokio runtime), for code that builds its own HTTP client from a base URL. `base_url()` is then `http://127.0.0.1:<port>/api/`, and `client()` / `client_blocking()` go through real HTTP. All helpers above work the same.
+
+## What the mock does
+
+- **Client API**: `filters` lists the values of offers in stock (`geo_country` arrives as an object with numeric keys when there are more than two countries, as on the server — the client normalizes it); `tariffs` gives the minimum price per period; `order` takes the exact minimum price, charges the balance and lowers the stock; `proxies` splits active and expired by the clock; `update_proxy` validates the frequencies; fingerprints work on private proxies only.
+- **Sale**: `catalog`, `countries`, `pools` and `offer` are derived from the offers; `order_many` buys at an exact pool price; `batch_order` buys all `count` at once or answers 400; showcase purchases (`proxy_id`) are not modelled (422 `The proxy_id is invalid.`); subscriptions and deferred orders are stored (deferred ones stay `new`: nothing links them to a top-up).
+- **Orders**: paginated 15 per page with `links`/`meta`; `external_ip` is `192.0.2.<id mod 256>`; `vpn_config` is a `text/plain` `config.ovpn`; `change_protocol` switches protocol and port (at most twice); `recover` succeeds at once; `feedback` answers 201, then 200.
+- **Account**: `payment` amounts are numbers, bonus `None`; `check_balance` uses the money balance only; `periods` `[1, 7, 14, 30]`; `fee` 30 % / `0.30`.
+- Not imitated: the global rate limits (60/120 per minute), bonuses, reboot intervals of recoveries, another account's resources (403).

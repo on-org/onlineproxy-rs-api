@@ -1,0 +1,16 @@
+# onlineproxy-rs-api
+
+> Typed async and blocking Rust client for the OnlineProxy API.
+
+## Documentation Sets
+
+- [onlineproxy-rs-api — full docs](https://on-org.github.io/onlineproxy-rs-api/llms-full.txt): Complete documentation of the onlineproxy-rs-api SDK.
+
+## Documentation
+
+- [Account](https://on-org.github.io/onlineproxy-rs-api/raw/account.md): Money and bonus balances, purchase check, rental periods and the service fee — client.account().
+- [Changelog](https://on-org.github.io/onlineproxy-rs-api/raw/changelog.md): Release notes of onlineproxy-rs-api.
+- [Client API](https://on-org.github.io/onlineproxy-rs-api/raw/client.md): Balance, tariffs, buying one proxy, managing and rotating proxies — client.client().
+- [Orders](https://on-org.github.io/onlineproxy-rs-api/raw/orders.md): Bought orders — list, settings, rotation, credentials, VPN config, protocol change, recovery, feedback — client.orders().
+- [Sale](https://on-org.github.io/onlineproxy-rs-api/raw/sale.md): Catalog, pools, purchases, batch orders, stock subscriptions and deferred orders — client.sale().
+- [Testing](https://on-org.github.io/onlineproxy-rs-api/raw/testing.md): Test your integration offline with MockOnlineProxy — no network, token or money.
